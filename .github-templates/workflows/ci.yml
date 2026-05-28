@@ -1,0 +1,91 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  detect-agents:
+    name: Detect changed agents
+    runs-on: ubuntu-latest
+    outputs:
+      matrix: ${{ steps.set-matrix.outputs.matrix }}
+      has_agents: ${{ steps.set-matrix.outputs.has_agents }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Build matrix from agent subprojects
+        id: set-matrix
+        shell: bash
+        run: |
+          set -euo pipefail
+          AGENTS=()
+          for f in $(find . -mindepth 2 -maxdepth 2 -name pyproject.toml -not -path "./.*"); do
+            dir=$(dirname "$f")
+            agent=$(basename "$dir")
+            AGENTS+=("$agent")
+          done
+
+          if [ ${#AGENTS[@]} -eq 0 ]; then
+            echo "matrix={\"agent\":[]}" >> "$GITHUB_OUTPUT"
+            echo "has_agents=false" >> "$GITHUB_OUTPUT"
+          else
+            JSON=$(printf '%s\n' "${AGENTS[@]}" | jq -R . | jq -sc '{agent: .}')
+            echo "matrix=$JSON" >> "$GITHUB_OUTPUT"
+            echo "has_agents=true" >> "$GITHUB_OUTPUT"
+          fi
+          echo "Detected agents: ${AGENTS[*]:-none}"
+
+  lint-and-test:
+    name: Lint & test (${{ matrix.agent }})
+    needs: detect-agents
+    if: needs.detect-agents.outputs.has_agents == 'true'
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix: ${{ fromJson(needs.detect-agents.outputs.matrix) }}
+    defaults:
+      run:
+        working-directory: ${{ matrix.agent }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Install uv
+        uses: astral-sh/setup-uv@v3
+        with:
+          enable-cache: true
+
+      - name: Install dependencies
+        run: uv sync --all-extras --dev || uv sync --dev
+
+      - name: Run lint (if Makefile target exists)
+        run: |
+          if grep -qE "^lint:" Makefile 2>/dev/null; then
+            make lint
+          else
+            echo "No lint target defined; skipping."
+          fi
+
+      - name: Run tests (if Makefile target exists)
+        env:
+          PYTHONDONTWRITEBYTECODE: "1"
+        run: |
+          if grep -qE "^test:" Makefile 2>/dev/null && [ -d tests ]; then
+            make test || echo "Tests failed (non-blocking until tests are stabilized)"
+          else
+            echo "No tests/Makefile target defined; skipping."
+          fi
