@@ -1,0 +1,117 @@
+name: Deploy Agent
+
+on:
+  workflow_dispatch:
+    inputs:
+      agent:
+        description: "Agent subproject to deploy (folder name, e.g. joke-agent)"
+        required: true
+        type: string
+      gcp_project_id:
+        description: "Target Google Cloud project ID"
+        required: true
+        type: string
+      gcp_location:
+        description: "Vertex AI / Agent Engine location"
+        required: false
+        default: "us-central1"
+        type: string
+      agent_identity:
+        description: "Enable per-agent IAM identity (--agent-identity)"
+        required: false
+        default: false
+        type: boolean
+
+permissions:
+  contents: read
+  id-token: write
+
+jobs:
+  deploy:
+    name: Deploy ${{ inputs.agent }} to ${{ inputs.gcp_project_id }}
+    runs-on: ubuntu-latest
+    environment: production
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Validate agent path
+        run: |
+          if [ ! -d "${{ inputs.agent }}" ]; then
+            echo "::error::Agent folder '${{ inputs.agent }}' does not exist."
+            exit 1
+          fi
+          if [ ! -f "${{ inputs.agent }}/Makefile" ]; then
+            echo "::error::No Makefile found in '${{ inputs.agent }}'. Cannot deploy."
+            exit 1
+          fi
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Install uv
+        uses: astral-sh/setup-uv@v3
+        with:
+          enable-cache: true
+
+      - name: Detect available GCP auth method
+        id: auth_mode
+        env:
+          GCP_SA_KEY: ${{ secrets.GCP_SA_KEY }}
+          GCP_WORKLOAD_IDENTITY_PROVIDER: ${{ vars.GCP_WORKLOAD_IDENTITY_PROVIDER }}
+        run: |
+          if [ -n "$GCP_WORKLOAD_IDENTITY_PROVIDER" ]; then
+            echo "mode=wif" >> "$GITHUB_OUTPUT"
+          elif [ -n "$GCP_SA_KEY" ]; then
+            echo "mode=sa_json" >> "$GITHUB_OUTPUT"
+          else
+            echo "::error::No GCP authentication configured. Set GCP_WORKLOAD_IDENTITY_PROVIDER var (preferred) or GCP_SA_KEY secret."
+            exit 1
+          fi
+
+      - name: Authenticate to Google Cloud (Workload Identity Federation)
+        if: steps.auth_mode.outputs.mode == 'wif'
+        uses: google-github-actions/auth@v2
+        with:
+          workload_identity_provider: ${{ vars.GCP_WORKLOAD_IDENTITY_PROVIDER }}
+          service_account: ${{ vars.GCP_SERVICE_ACCOUNT }}
+
+      - name: Authenticate to Google Cloud (Service Account JSON fallback)
+        if: steps.auth_mode.outputs.mode == 'sa_json'
+        uses: google-github-actions/auth@v2
+        with:
+          credentials_json: ${{ secrets.GCP_SA_KEY }}
+
+      - name: Set up gcloud
+        uses: google-github-actions/setup-gcloud@v2
+        with:
+          project_id: ${{ inputs.gcp_project_id }}
+
+      - name: Install agent dependencies
+        working-directory: ${{ inputs.agent }}
+        run: make install
+
+      - name: Deploy agent
+        working-directory: ${{ inputs.agent }}
+        env:
+          GOOGLE_CLOUD_PROJECT: ${{ inputs.gcp_project_id }}
+          GOOGLE_CLOUD_LOCATION: ${{ inputs.gcp_location }}
+          GOOGLE_GENAI_USE_VERTEXAI: "True"
+        run: |
+          if [ "${{ inputs.agent_identity }}" = "true" ]; then
+            make deploy AGENT_IDENTITY=true
+          else
+            make deploy
+          fi
+
+      - name: Upload deployment metadata
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: deployment-metadata-${{ inputs.agent }}
+          path: |
+            ${{ inputs.agent }}/deployment_metadata.json
+            ${{ inputs.agent }}/app/app_utils/.requirements.txt
+          if-no-files-found: ignore
